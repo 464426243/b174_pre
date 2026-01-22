@@ -27,7 +27,52 @@ const (
 	EnemyCount      = 6
 	MaxLives        = 3   // Maximum number of lives
 	RespawnDelay    = 2.0 // Seconds to wait before respawn
+
+	PlayerMaxHP = 100.0
+	EnemyMaxHP  = 60.0
+
+	PlayerPunchRange     = 70.0
+	PlayerPunchDamage    = 18.0
+	PlayerPunchCooldown  = 0.55
+	PlayerDashCooldown   = 1.25
+	PlayerDashSpeedBoost = 520.0
+	PlayerHealCooldown   = 6.0
+	PlayerHealAmount     = 25.0
+
+	EnemySlashRange    = 65.0
+	EnemySlashDamage   = 12.0
+	EnemySlashCooldown = 1.10
+	EnemyLeapCooldown  = 3.25
+	EnemySpitCooldown  = 2.40
+
+	ProjectileRadius         = 7.0
+	EnemySpitProjectileSpeed = 420.0
+	EnemySpitProjectileDamage = 9.0
 )
+
+type SkillCooldowns struct {
+	NextReady map[string]float64
+}
+
+func (c *SkillCooldowns) Ready(skillID string, now float64) bool {
+	if c == nil {
+		return false
+	}
+	if c.NextReady == nil {
+		return true
+	}
+	return now >= c.NextReady[skillID]
+}
+
+func (c *SkillCooldowns) PutOnCooldown(skillID string, now float64, cooldownSec float64) {
+	if c == nil {
+		return
+	}
+	if c.NextReady == nil {
+		c.NextReady = make(map[string]float64, 8)
+	}
+	c.NextReady[skillID] = now + cooldownSec
+}
 
 type Player struct {
 	Position    rl.Vector2
@@ -40,6 +85,9 @@ type Player struct {
 	Lives       int     // Player lives
 	IsDead      bool    // Death state
 	RespawnTime float64 // Time when player can respawn
+	MaxHP       float32
+	HP          float32
+	Cooldowns   SkillCooldowns
 }
 
 type Enemy struct {
@@ -53,6 +101,9 @@ type Enemy struct {
 	AirJumpAvailable bool
 	Active           bool
 	RespawnTimer     float64
+	MaxHP            float32
+	HP               float32
+	Cooldowns        SkillCooldowns
 }
 
 type Platform struct {
@@ -70,6 +121,17 @@ type Grenade struct {
 	Timer    float32
 	Active   bool
 	Exploded bool
+}
+
+type Projectile struct {
+	Position     rl.Vector2
+	Velocity     rl.Vector2
+	Radius       float32
+	Damage       float32
+	FromEnemy    bool
+	Active       bool
+	SpawnTime    float64
+	MaxLifetime  float64
 }
 
 func main() {
@@ -90,6 +152,9 @@ func main() {
 		Lives:       MaxLives,
 		IsDead:      false,
 		RespawnTime: 0,
+		MaxHP:       PlayerMaxHP,
+		HP:          PlayerMaxHP,
+		Cooldowns:   SkillCooldowns{NextReady: make(map[string]float64, 8)},
 	}
 
 	// Create platforms
@@ -120,6 +185,9 @@ func main() {
 			AirJumpAvailable: true,
 			Active:           true,
 			RespawnTimer:     0,
+			MaxHP:            EnemyMaxHP,
+			HP:               EnemyMaxHP,
+			Cooldowns:        SkillCooldowns{NextReady: make(map[string]float64, 8)},
 		}
 	}
 
@@ -135,6 +203,8 @@ func main() {
 		Active:   false,
 		Exploded: false,
 	}
+
+	projectiles := make([]Projectile, 0, 64)
 
 	camera := rl.NewCamera2D(
 		rl.NewVector2(float32(ScreenWidth)/2, float32(ScreenHeight)/2),
@@ -188,6 +258,17 @@ func main() {
 					player.OnGround = false
 				}
 
+				// Skills
+				if rl.IsKeyPressed(rl.KeyF) {
+					tryPlayerPunch(&player, enemies, currentTime)
+				}
+				if rl.IsKeyPressed(rl.KeyE) {
+					tryPlayerDash(&player, currentTime)
+				}
+				if rl.IsKeyPressed(rl.KeyQ) {
+					tryPlayerHeal(&player, currentTime)
+				}
+
 				// Throw grenade (Space key, with cooldown)
 				if rl.IsKeyPressed(rl.KeySpace) && currentTime-player.LastGrenade >= GrenadeCooldown && !grenade.Active {
 					mousePos := rl.GetMousePosition()
@@ -202,6 +283,7 @@ func main() {
 					grenade.Active = true
 					grenade.Exploded = false
 					player.LastGrenade = currentTime
+					player.Cooldowns.PutOnCooldown("grenade", currentTime, GrenadeCooldown)
 				}
 
 				// Apply gravity to player
@@ -225,24 +307,23 @@ func main() {
 						enemies[i].RespawnTimer = 0
 						// Reset enemy position
 						enemies[i].Position = rl.NewVector2((rand.Float32()-0.5)*ArenaWidth, (rand.Float32()+0.5)*ScreenHeight/2)
+						enemies[i].Velocity = rl.NewVector2(0, 0)
+						enemies[i].HP = enemies[i].MaxHP
 					}
 				} else if enemies[i].Position.Y > float32(ScreenHeight+300) {
 					enemies[i].Active = false
 				} else {
+					if !player.IsDead {
+						enemyAIThinkAndAct(&enemies[i], &player, &projectiles, currentTime)
+					}
 					updateEnemy(&enemies[i], platforms, dt)
-					// Check collision with player only if player is alive
 					if !player.IsDead && checkCollision(enemies[i].getRect(), player.getRect()) {
-						// Enemy "punches" player - apply knockback
-						direction := 1.0
-						if player.Position.X < enemies[i].Position.X {
-							direction = -1.0
-						}
-						player.Velocity.X = float32(direction * EnemyKnockback)
-						player.Velocity.Y = JumpSpeed / 2 // Slight upward knock
-						player.OnGround = false
+						tryEnemySlash(&enemies[i], &player, currentTime, &gameOver)
 					}
 				}
 			}
+
+			updateProjectiles(&projectiles, platforms, &player, enemies, dt, currentTime, &gameOver)
 
 			// Update grenade
 			if grenade.Active {
@@ -262,7 +343,7 @@ func main() {
 							grenade.Exploded = true
 							grenade.Timer = 0.5
 
-							applyGrenadeForce(&grenade, &player, enemies)
+							applyGrenadeEffects(&grenade, &player, enemies, currentTime, &gameOver)
 						}
 					}
 
@@ -342,6 +423,18 @@ func main() {
 			}
 		}
 
+		// Draw projectiles
+		for i := range projectiles {
+			if !projectiles[i].Active {
+				continue
+			}
+			color := rl.Green
+			if projectiles[i].FromEnemy {
+				color = rl.Maroon
+			}
+			rl.DrawCircle(int32(projectiles[i].Position.X), int32(projectiles[i].Position.Y), projectiles[i].Radius, color)
+		}
+
 		// Draw player
 		if !player.IsDead {
 			rl.DrawRectangle(int32(player.Position.X), int32(player.Position.Y), int32(player.Width), int32(player.Height), rl.Red)
@@ -350,10 +443,13 @@ func main() {
 		rl.EndMode2D()
 
 		// Draw UI
-		rl.DrawText("Use A/D to move, W to jump, Space to throw grenade", 10, 10, 20, rl.Black)
+		rl.DrawText("A/D move, W jump, Space grenade, F punch, E dash, Q heal", 10, 10, 20, rl.Black)
 		rl.DrawText(fmt.Sprintf("Collectibles: %d/6", collectedCount), 10, 40, 20, rl.Black)
 		rl.DrawText(fmt.Sprintf("Lives: %d", player.Lives), 10, 70, 20, rl.Black)
 		rl.DrawText(fmt.Sprintf("Score: %d", totalScore), 10, 100, 20, rl.Black)
+		if !player.IsDead {
+			rl.DrawText(fmt.Sprintf("HP: %d/%d", int(player.HP+0.5), int(player.MaxHP)), 10, 130, 20, rl.Black)
+		}
 
 		// Show respawn countdown
 		if player.IsDead && !gameOver {
@@ -382,11 +478,15 @@ func main() {
 					Lives:       MaxLives,
 					IsDead:      false,
 					RespawnTime: 0,
+					MaxHP:       PlayerMaxHP,
+					HP:          PlayerMaxHP,
+					Cooldowns:   SkillCooldowns{NextReady: make(map[string]float64, 8)},
 				}
 				collectedCount = 0
 				gameOver = false
 				spawnCollectibles(collectibles, platforms)
 				grenade.Active = false
+				projectiles = projectiles[:0]
 			}
 		}
 
@@ -438,7 +538,7 @@ func updatePlayer(player *Player, platforms []Platform, dt float32, gameOver *bo
 			slope := abs(player.Height/2+platform.Rect.Height/2) / abs(player.Width/2+platform.Rect.Width/2)
 
 			// Use absolute values to determine collision direction
-			if slope > abs(dy/dx) {
+			if slope > abs(dy/safeNonZero(dx)) {
 				// Horizontal collision
 				if dx > 0 {
 					// Colliding from right
@@ -467,6 +567,7 @@ func updatePlayer(player *Player, platforms []Platform, dt float32, gameOver *bo
 }
 
 func killPlayer(player *Player, currentTime float64, gameOver *bool) {
+	player.HP = 0
 	player.Lives--
 	if player.Lives <= 0 {
 		*gameOver = true
@@ -483,6 +584,7 @@ func respawnPlayer(player *Player) {
 	player.OnGround = false
 	player.JumpCount = 0
 	player.IsDead = false
+	player.HP = player.MaxHP
 }
 
 func updateEnemy(enemy *Enemy, platforms []Platform, dt float32) {
@@ -548,7 +650,7 @@ func updateEnemy(enemy *Enemy, platforms []Platform, dt float32) {
 			dy := (prevY + enemy.Height/2) - (platform.Rect.Y + platform.Rect.Height/2)
 			slope := abs(enemy.Height/2+platform.Rect.Height/2) / abs(enemy.Width/2+platform.Rect.Width/2)
 
-			if slope > abs(dy/dx) {
+			if slope > abs(dy/safeNonZero(dx)) {
 				// Horizontal collision
 				if dx > 0 {
 					enemy.Position.X = platform.Rect.X + platform.Rect.Width
@@ -665,30 +767,42 @@ func maxHorizontalDistance(enemy Enemy, verticalDistance float64) float64 {
 func moveTowardsPlatform(enemy *Enemy, platform Platform) {
 	// Adjust bot's velocity to move towards the platform
 	direction := rl.Vector2Subtract(rl.NewVector2(platform.Rect.X, platform.Rect.Y), enemy.Position)
-	dirX := direction.X / abs(direction.X)
+	ax := abs(direction.X)
+	if ax < 0.0001 {
+		return
+	}
+	dirX := direction.X / ax
 	enemy.Velocity.X += dirX * Acceleration
 }
 
-func applyGrenadeForce(grenade *Grenade, player *Player, enemies []Enemy) {
+func applyGrenadeEffects(grenade *Grenade, player *Player, enemies []Enemy, now float64, gameOver *bool) {
 	// Apply force to player
 	playerDist := distance(grenade.Position, player.Position)
 	if playerDist < GrenadeRadius {
+		if playerDist < 1 {
+			playerDist = 1
+		}
 		force := GrenadeMaxForce * (GrenadeRadius/playerDist - 1)
 		direction := normalizeVector(rl.Vector2Subtract(player.Position, grenade.Position))
 		player.Velocity.X += direction.X * force
 		player.Velocity.Y += direction.Y * force
 		player.OnGround = false
+		applyDamageToPlayer(player, float32(8+(GrenadeRadius-playerDist)/8.0), now, gameOver)
 	}
 
 	// Apply force to enemies
 	for i := range enemies {
 		enemyDist := distance(grenade.Position, enemies[i].Position)
 		if enemyDist < GrenadeRadius {
+			if enemyDist < 1 {
+				enemyDist = 1
+			}
 			force := GrenadeMaxForce * (GrenadeRadius/enemyDist - 1)
 			direction := normalizeVector(rl.Vector2Subtract(enemies[i].Position, grenade.Position))
 			enemies[i].Velocity.X += direction.X * force
 			enemies[i].Velocity.Y += direction.Y * force
 			enemies[i].OnGround = false
+			applyDamageToEnemy(&enemies[i], float32(14+(GrenadeRadius-enemyDist)/6.0), now)
 		}
 	}
 }
@@ -706,6 +820,264 @@ func normalizeVector(v rl.Vector2) rl.Vector2 {
 		return rl.NewVector2(v.X/mag, v.Y/mag)
 	}
 	return rl.NewVector2(0, 0)
+}
+
+func safeNonZero(x float32) float32 {
+	if abs(x) < 0.0001 {
+		if x < 0 {
+			return -0.0001
+		}
+		return 0.0001
+	}
+	return x
+}
+
+func clamp(v, lo, hi float32) float32 {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
+
+func tryPlayerPunch(player *Player, enemies []Enemy, now float64) {
+	if player == nil || player.IsDead {
+		return
+	}
+	if !player.Cooldowns.Ready("punch", now) {
+		return
+	}
+
+	closestIdx := -1
+	closestDist := float32(1e9)
+	playerCenter := rl.NewVector2(player.Position.X+player.Width/2, player.Position.Y+player.Height/2)
+	for i := range enemies {
+		if !enemies[i].Active || enemies[i].HP <= 0 {
+			continue
+		}
+		enemyCenter := rl.NewVector2(enemies[i].Position.X+enemies[i].Width/2, enemies[i].Position.Y+enemies[i].Height/2)
+		d := distance(playerCenter, enemyCenter)
+		if d <= PlayerPunchRange && d < closestDist {
+			closestDist = d
+			closestIdx = i
+		}
+	}
+	if closestIdx < 0 {
+		return
+	}
+
+	dir := float32(1)
+	if enemies[closestIdx].Position.X < player.Position.X {
+		dir = -1
+	}
+	enemies[closestIdx].Velocity.X += dir * 420
+	enemies[closestIdx].Velocity.Y = JumpSpeed / 2
+	enemies[closestIdx].OnGround = false
+	applyDamageToEnemy(&enemies[closestIdx], PlayerPunchDamage, now)
+
+	player.Cooldowns.PutOnCooldown("punch", now, PlayerPunchCooldown)
+}
+
+func tryPlayerDash(player *Player, now float64) {
+	if player == nil || player.IsDead {
+		return
+	}
+	if !player.Cooldowns.Ready("dash", now) {
+		return
+	}
+	dir := float32(0)
+	if rl.IsKeyDown(rl.KeyD) {
+		dir = 1
+	} else if rl.IsKeyDown(rl.KeyA) {
+		dir = -1
+	}
+	if dir == 0 {
+		if player.Velocity.X > 5 {
+			dir = 1
+		} else if player.Velocity.X < -5 {
+			dir = -1
+		} else {
+			dir = 1
+		}
+	}
+	player.Velocity.X = dir * PlayerDashSpeedBoost
+	player.Cooldowns.PutOnCooldown("dash", now, PlayerDashCooldown)
+}
+
+func tryPlayerHeal(player *Player, now float64) {
+	if player == nil || player.IsDead {
+		return
+	}
+	if !player.Cooldowns.Ready("heal", now) {
+		return
+	}
+	if player.HP <= 0 {
+		return
+	}
+	player.HP = clamp(player.HP+PlayerHealAmount, 0, player.MaxHP)
+	player.Cooldowns.PutOnCooldown("heal", now, PlayerHealCooldown)
+}
+
+func enemyAIThinkAndAct(enemy *Enemy, player *Player, projectiles *[]Projectile, now float64) {
+	if enemy == nil || player == nil || player.IsDead || !enemy.Active || enemy.HP <= 0 {
+		return
+	}
+	if enemy.Target == nil {
+		enemy.Target = player
+	}
+
+	enemyCenter := rl.NewVector2(enemy.Position.X+enemy.Width/2, enemy.Position.Y+enemy.Height/2)
+	playerCenter := rl.NewVector2(player.Position.X+player.Width/2, player.Position.Y+player.Height/2)
+	d := distance(enemyCenter, playerCenter)
+	dy := player.Position.Y - enemy.Position.Y
+
+	if d <= EnemySlashRange {
+		return
+	}
+
+	if dy < -75 && enemy.OnGround && enemy.Cooldowns.Ready("leap", now) && d < 260 {
+		dir := float32(1)
+		if player.Position.X < enemy.Position.X {
+			dir = -1
+		}
+		enemy.Velocity.Y = JumpSpeed * 1.05
+		enemy.Velocity.X += dir * 220
+		enemy.OnGround = false
+		enemy.AirJumpAvailable = false
+		enemy.Cooldowns.PutOnCooldown("leap", now, EnemyLeapCooldown)
+		return
+	}
+
+	if d >= 240 && d <= 620 && enemy.Cooldowns.Ready("spit", now) && rand.Float32() < 0.08 {
+		dir := normalizeVector(rl.Vector2Subtract(playerCenter, enemyCenter))
+		p := Projectile{
+			Position:    enemyCenter,
+			Velocity:    rl.Vector2Scale(dir, EnemySpitProjectileSpeed),
+			Radius:      ProjectileRadius,
+			Damage:      EnemySpitProjectileDamage,
+			FromEnemy:   true,
+			Active:      true,
+			SpawnTime:   now,
+			MaxLifetime: 4.0,
+		}
+		*projectiles = append(*projectiles, p)
+		enemy.Cooldowns.PutOnCooldown("spit", now, EnemySpitCooldown)
+	}
+}
+
+func tryEnemySlash(enemy *Enemy, player *Player, now float64, gameOver *bool) {
+	if enemy == nil || player == nil || player.IsDead || !enemy.Active || enemy.HP <= 0 {
+		return
+	}
+	if !enemy.Cooldowns.Ready("slash", now) {
+		return
+	}
+	enemyCenter := rl.NewVector2(enemy.Position.X+enemy.Width/2, enemy.Position.Y+enemy.Height/2)
+	playerCenter := rl.NewVector2(player.Position.X+player.Width/2, player.Position.Y+player.Height/2)
+	if distance(enemyCenter, playerCenter) > EnemySlashRange {
+		return
+	}
+
+	dir := float32(1)
+	if player.Position.X < enemy.Position.X {
+		dir = -1
+	}
+	player.Velocity.X = dir * EnemyKnockback
+	player.Velocity.Y = JumpSpeed / 2
+	player.OnGround = false
+	applyDamageToPlayer(player, EnemySlashDamage, now, gameOver)
+	enemy.Cooldowns.PutOnCooldown("slash", now, EnemySlashCooldown)
+}
+
+func applyDamageToPlayer(player *Player, dmg float32, now float64, gameOver *bool) {
+	if player == nil || player.IsDead || dmg <= 0 {
+		return
+	}
+	player.HP -= dmg
+	if player.HP <= 0 {
+		killPlayer(player, now, gameOver)
+	}
+}
+
+func applyDamageToEnemy(enemy *Enemy, dmg float32, now float64) {
+	if enemy == nil || !enemy.Active || dmg <= 0 {
+		return
+	}
+	enemy.HP -= dmg
+	if enemy.HP <= 0 {
+		enemy.HP = 0
+		enemy.Active = false
+		enemy.Velocity = rl.NewVector2(0, 0)
+		enemy.RespawnTimer = now + 10.0
+	}
+}
+
+func updateProjectiles(projectiles *[]Projectile, platforms []Platform, player *Player, enemies []Enemy, dt float32, now float64, gameOver *bool) {
+	if projectiles == nil || len(*projectiles) == 0 {
+		return
+	}
+
+	for i := range *projectiles {
+		p := &(*projectiles)[i]
+		if !p.Active {
+			continue
+		}
+		if now-p.SpawnTime >= p.MaxLifetime {
+			p.Active = false
+			continue
+		}
+
+		p.Position.X += p.Velocity.X * dt
+		p.Position.Y += p.Velocity.Y * dt
+
+		if p.Position.Y > float32(ScreenHeight+400) || p.Position.Y < -400 || p.Position.X < -ArenaWidth || p.Position.X > ArenaWidth {
+			p.Active = false
+			continue
+		}
+
+		projectileRect := rl.NewRectangle(p.Position.X-p.Radius, p.Position.Y-p.Radius, p.Radius*2, p.Radius*2)
+		for _, platform := range platforms {
+			if rl.CheckCollisionRecs(projectileRect, platform.Rect) {
+				p.Active = false
+				break
+			}
+		}
+		if !p.Active {
+			continue
+		}
+
+		if p.FromEnemy && player != nil && !player.IsDead {
+			if rl.CheckCollisionRecs(projectileRect, player.getRect()) {
+				p.Active = false
+				applyDamageToPlayer(player, p.Damage, now, gameOver)
+				dir := normalizeVector(rl.Vector2Subtract(player.Position, p.Position))
+				player.Velocity.X += dir.X * 200
+				player.Velocity.Y += dir.Y * 140
+				player.OnGround = false
+			}
+		} else if !p.FromEnemy {
+			for ei := range enemies {
+				if !enemies[ei].Active || enemies[ei].HP <= 0 {
+					continue
+				}
+				if rl.CheckCollisionRecs(projectileRect, enemies[ei].getRect()) {
+					p.Active = false
+					applyDamageToEnemy(&enemies[ei], p.Damage, now)
+					break
+				}
+			}
+		}
+	}
+
+	dst := (*projectiles)[:0]
+	for i := range *projectiles {
+		if (*projectiles)[i].Active {
+			dst = append(dst, (*projectiles)[i])
+		}
+	}
+	*projectiles = dst
 }
 
 func spawnCollectibles(collectibles []Collectible, platforms []Platform) {
